@@ -1,4 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace FailureFlags
 {
@@ -12,7 +14,7 @@ namespace FailureFlags
     /// result in changing control flow (like exceptions, shutdowns, panics, etc.) then the behavior chain may not realize
     /// some effects.
     /// </summary>
-    public class DelayedException : IBehavior
+    public class DelayedException : IAsyncBehavior
     {
         private readonly Latency _latency;
         private readonly ExceptionBehavior _exception;
@@ -31,6 +33,12 @@ namespace FailureFlags
         {
             _latency.ApplyBehavior(experiments);
             _exception.ApplyBehavior(experiments);
+        }
+
+        public async Task ApplyBehaviorAsync(Experiment[] experiments, CancellationToken cancellationToken = default)
+        {
+            await _latency.ApplyBehaviorAsync(experiments, cancellationToken).ConfigureAwait(false);
+            await _exception.ApplyBehaviorAsync(experiments, cancellationToken).ConfigureAwait(false);
         }
     }
 }

@@ -27,27 +27,24 @@ namespace FailureFlags
             Assert.Throws<FailureFlagException>(() => exceptionBehavior.ApplyBehavior(experiments));
         }
 
-        [Fact]
-        public void ApplyBehavior_ShouldThrowException_WhenExceptionEffectIsPresent()
+        [Theory]
+        [InlineData("TestException")]
+        [InlineData("InvalidOperationException")]
+        [InlineData("Failure Flag error triggered")]
+        [InlineData("timeout, retry later")]
+        public void ApplyBehavior_ThrowsFailureFlagExceptionWithTheString_WhenExceptionEffectIsAString(string message)
         {
-            // Arrange
             var experiments = new[]
             {
                     new Experiment
                     {
                         Name = "TestExperiment",
-                        Guid = "1234",
-                        Rate = 1.0f,
-                        Effect = new Dictionary<string, object>
-                        {
-                            { "exception", "TestException" }
-                        }
+                        Effect = new Dictionary<string, object> { { "exception", message } }
                     }
             };
-            var exceptionBehavior = new ExceptionBehavior();
 
-            // Act & Assert
-            Assert.Equal("Exception of type 'TestException' was thrown.", Assert.ThrowsAny<System.Exception>(() => exceptionBehavior.ApplyBehavior(experiments)).Message);
+            var exception = Assert.Throws<FailureFlagException>(() => new ExceptionBehavior().ApplyBehavior(experiments));
+            Assert.Equal($"Exception injected by failure flag: {message}", exception.Message);
         }
 
         [Fact]

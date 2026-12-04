@@ -10,9 +10,9 @@ namespace FailureFlags
     /// their code stops compiling with CS0104. Use <see cref="ExceptionBehavior"/>.
     ///
     /// Note that keeping this shim keeps that ambiguity alive. It exists only so that existing
-    /// source keeps compiling for one release.
+    /// source keeps compiling until the next major release.
     /// </summary>
-    [Obsolete("Renamed to ExceptionBehavior, because FailureFlags.Exception is ambiguous with System.Exception. This shim will be removed in the next release.")]
+    [Obsolete("Renamed to ExceptionBehavior, because FailureFlags.Exception is ambiguous with System.Exception. This shim will be removed in the next major release.")]
     public class Exception : ExceptionBehavior
     {
     }

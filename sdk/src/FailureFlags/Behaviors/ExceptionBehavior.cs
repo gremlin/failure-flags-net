@@ -1,10 +1,9 @@
 ﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
-using System.Reflection.Emit;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace FailureFlags
 {
@@ -18,7 +17,7 @@ namespace FailureFlags
     /// result in changing control flow (like exceptions, shutdowns, panics, etc.) then the behavior chain may not realize
     /// some effects.
     /// </summary>
-    public class ExceptionBehavior : IBehavior
+    public class ExceptionBehavior : IAsyncBehavior
     {
         private readonly ILogger _logger;
 
@@ -40,18 +39,18 @@ namespace FailureFlags
 
             foreach (var e in exceptions)
             {
-                if (e is string exceptionName)
+                // A string is the message, as in every other SDK, so one catch (FailureFlagException)
+                // handles every injected fault.
+                if (e is string message)
                 {
-                    System.Exception? exception = CreateException(exceptionName);
-                    // If we failed to create the given exception, then fall back on a FailureFlagException
-                    throw exception ?? new FailureFlagException($"Exception injected by failure flag: {exceptionName}");
+                    throw Injected(message);
                 }
 
                 if (e is Dictionary<string, object> map)
                 {
                     if (map.TryGetValue("message", out var exceptionMessage))
                     {
-                        throw new FailureFlagException($"Exception injected by failure flag: {exceptionMessage}");
+                        throw Injected(exceptionMessage);
                     }
                     _logger.LogWarning(
                         "exception effect has no \"message\" property, throwing nothing; its properties were: {Properties}",
@@ -65,24 +64,23 @@ namespace FailureFlags
             }
         }
 
-        private static System.Exception? CreateException(string exceptionName)
+        public Task ApplyBehaviorAsync(Experiment[] experiments, CancellationToken cancellationToken = default)
         {
+            // Throws nothing synchronously; the injected exception travels in the task, as awaiters expect.
             try
             {
-                var assemblyName = new AssemblyName(exceptionName);
-                if (assemblyName.Name == null) return null;
-                var assemblyBuilder = AssemblyBuilder.DefineDynamicAssembly(assemblyName, AssemblyBuilderAccess.RunAndCollect);
-                var moduleBuilder = assemblyBuilder.DefineDynamicModule(assemblyName.Name);
-                var typeBuilder = moduleBuilder.DefineType(assemblyName.Name, TypeAttributes.Public, typeof(System.Exception));
-
-                var exceptionType = typeBuilder.CreateType();
-                if (exceptionType == null) return null;
-                return (System.Exception?)Activator.CreateInstance(exceptionType);
+                ApplyBehavior(experiments);
+                return Task.CompletedTask;
             }
-            catch (System.Exception)
+            catch (System.Exception e)
             {
-                return null;
+                return Task.FromException(e);
             }
+        }
+
+        private static FailureFlagException Injected(object message)
+        {
+            return new FailureFlagException($"Exception injected by failure flag: {message}");
         }
     }
 }

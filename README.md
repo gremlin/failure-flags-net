@@ -103,7 +103,7 @@ Everything is configured by environment variable. The endpoint and timeout can a
 | `FAILURE_FLAGS_ENABLED` | unset (disabled) | Enables the SDK. Must be `true`, `yes`, or `1`, case insensitively. Any other value, including `false` and the empty string, leaves the SDK disabled. |
 | `FAILURE_FLAGS_ENDPOINT` | `http://localhost:5032/experiment` | Full sidecar URL. Takes precedence over `GREMLIN_SIDECAR_HOST` and `GREMLIN_SIDECAR_PORT`. |
 | `GREMLIN_SIDECAR_HOST` | `localhost` | Sidecar host. Either this or the port may be set alone. |
-| `GREMLIN_SIDECAR_PORT` | `5032` | Sidecar port. A value that is not a number in 1..65535 falls back to the default. |
+| `GREMLIN_SIDECAR_PORT` | `5032` | Sidecar port, as a bare port (`5099`) or in the sidecar's own `host:port` form (`localhost:5099`, `:5099`, `0.0.0.0:5099`), so the same value can be set on the app and the sidecar. A host in this variable is used only when `GREMLIN_SIDECAR_HOST` is unset and it is not a listen-any address. Anything else falls back to `5032` with a warning. |
 | `FAILURE_FLAGS_TIMEOUT_MS` | `50` | How long the SDK will wait for the sidecar before giving up and returning no experiments. |
 
 The timeout matters more than it looks. The sidecar is a co-process on loopback, so anything slower
@@ -128,7 +128,7 @@ using FailureFlags;
 ...
 var gremlin = new GremlinFailureFlags();
 
-gremlin.Invoke(new FailureFlag()
+await gremlin.InvokeAsync(new FailureFlag()
 {
     Name = "http-ingress",
     Labels = new Dictionary<string, string>()
@@ -139,6 +139,36 @@ gremlin.Invoke(new FailureFlag()
 });
 ...
 ```
+
+Prefer `InvokeAsync` anywhere requests share a thread pool, which includes all of ASP.NET Core. The
+synchronous `Invoke` is still there and behaves the same, but it holds a pool thread for the lookup
+and for the whole of any injected latency; under load that starves the pool and slows routes that
+have no Failure Flag at all. `InvokeAsync` waits with `Task.Delay` and holds nothing. Code written
+against the `IFailureFlags` interface can switch to `IAsyncFailureFlags`, which both
+`GremlinFailureFlags` and `NoopFailureFlags` implement.
+
+Every injected exception is a `FailureFlagException`, whether the experiment's `exception` effect is
+a string (`"exception": "timeout, retry later"`) or an object with a `message`. Catch that one type
+to map injected faults to your own error handling.
+
+If a file has both `using FailureFlags;` and a bare `Exception` (implicit usings import `System`),
+the build fails with `CS0104`. This is the obsolete `FailureFlags.Exception` shim, kept so 1.0.x code
+still compiles until the next major release. Write `System.Exception` in that file, or use
+`ExceptionBehavior` if you meant the behavior.
+
+### Logging
+
+When nothing injects, the SDK tells you why. With no logger passed to the constructor, warnings and
+errors (sidecar unreachable, a non-2xx answer, a missed deadline, an effect that cannot be applied,
+an unparsable `GREMLIN_SIDECAR_PORT`) go to stderr, each kind at most once a minute. Pass an
+`ILogger<GremlinFailureFlags>` to route them into your own logging instead, or
+`NullLogger<GremlinFailureFlags>.Instance` to silence them.
+
+### Trimming and Native AOT
+
+The package is annotated trimmable and AOT compatible on `net8.0` and later, and serializes with
+source-generated `System.Text.Json` metadata, so `PublishTrimmed` and `PublishAot` work without
+extra configuration.
 
 ## Building and Testing the SDK
 
@@ -154,6 +184,46 @@ $ dotnet test
 ```
 
 ## Release notes
+
+### 2.1.0
+
+The public API only grows in this release, but three fixes change what experiments do at runtime.
+Read these before upgrading.
+
+**Impact Probability is applied once.** The sidecar already returns an experiment on roughly `rate`
+of lookups, and every earlier release rolled again in the SDK, so delivered impact was about `rate²`:
+at 25% you got about 6%. The SDK no longer rolls. `Invoke` returns and applies everything the sidecar
+returns, matching the Go SDK. **If you tuned rates up to compensate, turn them back down**, or
+expect up to 4x more impact at 25% and 10x more at 10%.
+
+**A string `exception` effect is now the message of a `FailureFlagException`.** It used to name a
+new type created at runtime, which no `catch` could match by type and which `catch
+(FailureFlagException)` missed, so the documented `{"exception": "Failure Flag error triggered"}`
+surfaced as an unhandled 500. A comma in the string silently switched it to a `FailureFlagException`.
+Now it is always `FailureFlagException("Exception injected by failure flag: <string>")`, the same as
+the object form and the other SDKs.
+
+**Negative latency throws instead of sleeping.** `{"latency": -1}` is `Timeout.Infinite` to
+`Thread.Sleep`, so it parked every impacted request forever, past the end of the experiment. Any
+negative `latency`, `ms`, or `jitter` now throws `FailureFlagException`, as an unparsable value
+already did.
+
+Also in this release:
+
+- `InvokeAsync` and `FetchAsync` (new `IAsyncFailureFlags` interface), and `IAsyncBehavior`,
+  implemented by `Latency`, `ExceptionBehavior`, and `DelayedException`.
+- Failures are logged to stderr, rate limited, when no logger is passed. Non-2xx answers from the
+  sidecar and missed deadlines are now logged as such.
+- `GREMLIN_SIDECAR_PORT` accepts the sidecar's `host:port` form. Previously only a bare port worked
+  in the SDK, and a bare port is the one form that leaves the sidecar listening nowhere, so setting
+  one value on both containers always disconnected them.
+- Trimmed and Native AOT publishes work. Previously they silently never reached the sidecar.
+- A JSON `null` in an experiment (an effect value, `rate`, `effect` itself) no longer discards every
+  experiment in the response.
+- The first lookup in the process gets a 500ms deadline instead of 50ms, to cover connection setup and
+  JIT, which measured at 37-45ms on an idle machine and 128ms in a trimmed publish. Every later
+  lookup, on any client, gets the configured deadline.
+
 
 ### 2.0.0
 

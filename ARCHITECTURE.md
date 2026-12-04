@@ -13,8 +13,9 @@ That is the whole thing. It is small on purpose.
 The README promises Failure Flags are "safe to add to and leave in your application" and "will
 always fail safe if it cannot communicate with its sidecar." Concretely:
 
-- `Fetch` catches every exception and returns an empty array.
-- `Invoke` catches everything `Fetch` might still throw and returns an empty array.
+- `FetchAsync` catches every exception and returns an empty array. The one exception is
+  cancellation by the caller's own token, which propagates as `OperationCanceledException`.
+- `Fetch` and both `Invoke`s go through it, so they inherit the same guarantee.
 - The only exceptions that escape are the ones an active experiment asked for.
 
 This contract has a nasty consequence for anyone testing this library, and it is worth stating
@@ -35,7 +36,7 @@ Configuration parsing and value coercion are pure static functions. The instance
 | Pure | Where | Why it matters |
 |---|---|---|
 | `GremlinFailureFlags.ParseEnabled` | `GremlinFailureFlags.cs` | The whole truth table is testable without mutating process environment, which xunit runs test classes in parallel against. |
-| `GremlinFailureFlags.ResolveEndpoint` | `GremlinFailureFlags.cs` | Four-level precedence asserted directly instead of through a live HTTP call. |
+| `GremlinFailureFlags.ResolveEndpoint` | `GremlinFailureFlags.cs` | Four-level precedence and every `GREMLIN_SIDECAR_PORT` form asserted directly instead of through a live HTTP call. Returns a warning instead of logging it. |
 | `GremlinFailureFlags.ResolveTimeout` | `GremlinFailureFlags.cs` | Same. |
 | `Latency.TryToMilliseconds` | `Behaviors/Latency.cs` | Every numeric shape the wire can produce, covered by a table. |
 
@@ -53,10 +54,17 @@ constructor argument
       -> http://localhost:5032/experiment
 ```
 
+`GREMLIN_SIDECAR_PORT` is the sidecar's own listen address, documented there as `host:port`, so the
+SDK reads that form as well as a bare port. Reading only a bare port meant no single value worked on
+both containers: the sidecar's form silently sent the SDK to 5032, and a bare port left the sidecar
+listening nowhere. A listen-any host (`0.0.0.0`, `[::]`, empty) is not a dial target and means
+localhost. `GREMLIN_SIDECAR_HOST` beats a host given in the port variable.
+
 Timeout: constructor argument, then `FAILURE_FLAGS_TIMEOUT_MS`, then 50ms.
 
-Bad configuration never throws. A port that is not a number in 1..65535, or a timeout that is not a
-positive integer, falls back to the default. A fault injection library that takes the application
+Bad configuration never throws. A port value that parses as neither form, or a timeout that is not a
+positive integer, falls back to the default; the port case logs a warning, because a silent fallback
+there looks exactly like "no experiment running". A fault injection library that takes the application
 down over a malformed environment variable has failed at its one job.
 
 ## HTTP
@@ -69,20 +77,63 @@ that runs per request. And because the client is shared while the deadline is pe
 timeout cannot live on the client — each `Fetch` creates a `CancellationTokenSource` and passes its
 token to `SendAsync` and `ReadFromJsonAsync`.
 
-`Fetch` blocks on `.Result`. This is sync-over-async and it does park a thread-pool thread for the
-duration of the call, which is why the deadline is 50ms. It is **not** a deadlock risk under a
-single-threaded `SynchronizationContext`: `HttpClient` and `System.Net.Http.Json` use
-`ConfigureAwait(false)` throughout, so nothing is ever posted back to the captured context. This was
-measured on .NET Framework 4.8.1 under a context that captures continuations and never runs them;
-275ms, no deadlock, zero continuations posted. Do not restructure it on deadlock grounds.
+`FetchAsync` is the only implementation; `Fetch` is `FetchAsync(...).GetAwaiter().GetResult()`. This
+is sync-over-async and it does park a thread-pool thread for the duration of the call, which is why
+the deadline is 50ms. It is **not** a deadlock risk under a single-threaded `SynchronizationContext`:
+`HttpClient`, `System.Net.Http.Json`, and every `await` in this SDK use `ConfigureAwait(false)`, so
+nothing is ever posted back to the captured context. This was measured on .NET Framework 4.8.1 under a
+context that captures continuations and never runs them; 275ms, no deadlock, zero continuations
+posted. Do not restructure it on deadlock grounds, and **do not add an `await` without
+`ConfigureAwait(false)`**, which would make it one.
+
+The first lookup in the process gets a 500ms deadline (`FIRST_FETCH_TIMEOUT_MS`) instead of the
+configured one. It pays for connection setup and JIT, measured at 37-45ms of the 50ms default on an
+idle machine and 128ms in a trimmed publish. That applies to the first *attempt*, not the first
+success, so a missing sidecar costs one slow lookup rather than every one.
+
+The allowance is **per process** (`static _fetchedOnce`), because what it pays for is: the connection
+lives in the static `HttpClient`, and JIT happens once. Per instance, a client constructed per call,
+which nothing in the docs discourages, got 500ms on every lookup against a hung sidecar instead of
+50ms.
+
+Serialization uses the source-generated `FailureFlagsJsonContext`, never reflection. Reflection-based
+`System.Text.Json` is disabled under trimming and Native AOT, and because of the fail-safe contract
+that failure was silent: the SDK simply never reached the sidecar. `IsAotCompatible` is on for net8.0+
+so the analyzers fail the build on any regression.
+
+## Sync and async
+
+`Invoke` holds the calling thread for the lookup and the whole of any injected latency. On a shared
+pool (ASP.NET Core) that starves the pool, and a latency experiment on one flag slows routes that
+have no flag. `InvokeAsync` waits with `Task.Delay` and holds nothing.
+
+Both live alongside each other without breaking anyone: async is the separate `IAsyncFailureFlags :
+IFailureFlags` and `IAsyncBehavior : IBehavior`, because adding members to the existing interfaces
+breaks every implementer (and `net48` has no default interface methods). `InvokeAsync` awaits a
+behavior that implements `IAsyncBehavior` and calls `ApplyBehavior` on one that does not.
+
+`Latency` computes every delay first, validating all of them, and only then either sleeps (`Timeout`)
+or awaits (`DelayAsync`). Both are `protected virtual` so tests can capture the delay without waiting.
+
+## Logging
+
+With no logger passed, the SDK logs to `StderrLogger`: warnings and up, each message template at most
+once per minute. Every failure path reports only through the logger, and the documented constructor
+passes none, so with `NullLogger` as the default a dead sidecar, a bad response, and a missed deadline
+were all indistinguishable from "no experiment". Rate limiting is by template because these fire per
+request. Use message templates rather than interpolated strings, or each distinct message becomes its
+own key. No logging package is added: `StderrLogger` implements the abstractions directly.
 
 ## Behaviors
 
-`IBehavior` has one method, `ApplyBehavior(Experiment[])`. Three implementations ship:
+`IBehavior` has one method, `ApplyBehavior(Experiment[])`, and `IAsyncBehavior` adds
+`ApplyBehaviorAsync`. Three implementations ship, all of them both:
 
-- `Latency` sleeps.
-- `ExceptionBehavior` throws, synthesizing a named exception type via `Reflection.Emit` when the
-  effect names one, and falling back to `FailureFlagException`.
+- `Latency` sleeps, or awaits `Task.Delay`. Negative values are rejected, not clamped: `-1` is
+  `Timeout.Infinite` to both, and parked requests forever.
+- `ExceptionBehavior` throws `FailureFlagException`. A string effect is the message, the same as the
+  object form's `message` and every other SDK, so one `catch` handles every injected fault. Nothing
+  creates types at runtime, which would be unmatchable by `catch` and impossible under AOT.
 - `DelayedException` composes the two, latency first, and is the default.
 
 Ordering is the reason `DelayedException` exists: effects that change control flow have to run last,
@@ -100,13 +151,14 @@ DynamicProxy, which needs one.
 
 ## Randomness
 
-`Rng` holds one `[ThreadStatic] Random`, explicitly seeded. `Random` is not thread safe, and
-allocating one per roll is waste on a per-request path. It is deliberately not `Random.Shared`,
-which is .NET 6+; see below.
+**The SDK never rolls against `rate`.** The sidecar applies Impact Probability per lookup and returns
+an experiment only when it fires, so whatever it returns is applied. Rolling again here, as every
+release before 2.1.0 did, delivers `rate²`. If a sidecar ever stops filtering, the SDK and sidecar
+have to agree which side owns the roll; both owning it is the one wrong answer.
 
-Each experiment gets its own roll. Sharing one roll across every experiment in a batch makes
-experiments that are supposed to be statistically independent perfectly correlated: at a roll of
-0.3, every experiment with a rate above 0.3 fires together and every one below never fires.
+`Rng` remains for jitter. It holds one `[ThreadStatic] Random`, explicitly seeded. `Random` is not
+thread safe, and allocating one per roll is waste on a per-request path. It is deliberately not
+`Random.Shared`, which is .NET 6+; see below.
 
 ## Target framework
 
@@ -139,8 +191,10 @@ deviates, it is deliberate:
 
 - **`FAILURE_FLAGS_ENABLED` parsing** matches Go and the public documentation. Python checks only
   for the key's presence.
-- **Per-experiment probability rolls and returning the applied set** deviate from Python, which uses
-  one shared roll and returns everything fetched.
+- **No SDK-side probability roll** matches Go. Node, Python and Java roll again on top of the
+  sidecar and deliver `rate²`.
+- **A string `exception` effect is a message**, as in Node, Python, Java and Go.
+- **`GREMLIN_SIDECAR_PORT` accepts `host:port`**, the sidecar's own format, as well as a bare port.
 - **The endpoint override** exists only here; every other SDK hardcodes `localhost:5032`.
 - **The 50ms timeout** is looser than Go's 2ms and Python's 1ms, because `HttpClient` on a cold
   connection is not `urlopen`.

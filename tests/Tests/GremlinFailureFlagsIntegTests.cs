@@ -3,6 +3,9 @@ using Moq;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Text.Json;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
@@ -75,34 +78,6 @@ namespace FailureFlags
         }
 
         [Fact]
-        public void Invoke_DoesNothing_WhenNoExperimentReturnedWhenBehaviorPassed()
-        {
-            var effect = new Dictionary<string, object> { { "latency", 500 } };
-            var experiment = new Experiment { Effect = effect, Rate = 0f };
-
-            _wireMockServer
-                .Given(
-                    Request.Create()
-                        .WithPath("/experiment")
-                        .UsingPost())
-                .RespondWith(
-                    Response.Create()
-                        .WithStatusCode(200)
-                        .WithHeader("Content-Type", "application/json")
-                        .WithBody(JsonSerializer.Serialize(new Experiment[] { experiment }, jsonOptions)));
-
-            var failureFlag = new FailureFlag
-            {
-                Name = "test-1",
-                Labels = new Dictionary<string, string>(),
-                Debug = true
-            };
-
-            Experiment[] experiments = _gremlinFailureFlags.Invoke(failureFlag);
-            Assert.Empty(experiments);
-        }
-
-        [Fact]
         public void Invoke_IntroducesLatency_WhenExperimentReturnedAndLatencyInEffect()
         {
             var effect = new Dictionary<string, object> { { "latency", 500 } };
@@ -155,32 +130,6 @@ namespace FailureFlags
             };
             _gremlinFailureFlags.Invoke(failureFlag, behaviorMock.Object);
             behaviorMock.Verify(l => l.ApplyBehavior(It.IsAny<Experiment[]>()), Times.Once);
-        }
-
-        [Fact]
-        public void Invoke_BehaviorNotCalled_WhenExperimentZeroPercentProbable()
-        {
-            var effect = new Dictionary<string, object> { { "latency", 500 } };
-            var experiment = new Experiment { Effect = effect, Rate = 0f };
-            _wireMockServer
-                .Given(
-                    Request.Create()
-                        .WithPath("/experiment")
-                        .UsingPost())
-                .RespondWith(
-                    Response.Create()
-                        .WithStatusCode(200)
-                        .WithHeader("Content-Type", "application/json")
-                        .WithBody(JsonSerializer.Serialize(new Experiment[] { experiment }, jsonOptions)));
-            var behaviorMock = new Mock<IBehavior>();
-            var failureFlag = new FailureFlag
-            {
-                Name = "test-1",
-                Labels = new Dictionary<string, string>(),
-                Debug = true
-            };
-            _gremlinFailureFlags.Invoke(failureFlag, behaviorMock.Object);
-            behaviorMock.Verify(l => l.ApplyBehavior(It.IsAny<Experiment[]>()), Times.Never);
         }
 
         [Fact]
@@ -367,51 +316,37 @@ namespace FailureFlags
         }
 
         [Fact]
-        public void Fetch_GivesUpQuickly_WhenTheSidecarIsSlow()
+        public void Fetch_HoldsTheDeadline_ForEveryClientAfterTheProcesssFirstLookup()
         {
             // Without an explicit timeout HttpClient's 100 second default governs, and the measured
             // cost of the fail-safe path was 4.3 seconds even when the OS refused the connection
             // outright. Assert on elapsed time, not on "it returned empty" -- it returns empty
             // whether it worked perfectly or failed completely.
-            _wireMockServer
-                .Given(
-                    Request.Create()
-                        .WithPath("/experiment")
-                        .UsingPost())
-                .RespondWith(
-                    Response.Create()
-                        .WithStatusCode(200)
-                        .WithHeader("Content-Type", "application/json")
-                        .WithDelay(TimeSpan.FromSeconds(2))
-                        .WithBody(JsonSerializer.Serialize(
-                            new[] { new Experiment { Effect = new Dictionary<string, object> { { "latency", 500 } }, Rate = 1.0f } },
-                            jsonOptions)));
+            StubSidecar(@"[{""name"":""slow"",""rate"":1,""effect"":{}}]", TimeSpan.FromSeconds(2));
 
-            var impatient = new GremlinFailureFlags(
-                null,
-                _loggerMock.Object,
-                true,
-                endpoint: $"{_wireMockServer.Urls[0]}/experiment",
-                timeoutMs: 50);
-            var failureFlag = new FailureFlag
+            // Spend the process's first-lookup allowance, if no other test has yet.
+            new GremlinFailureFlags(null, new ListLogger(), true, endpoint: $"{_wireMockServer.Urls[0]}/experiment", timeoutMs: 50)
+                .Fetch(Flag());
+
+            // A fresh client per call is the pattern the docs invite. It must not get the
+            // allowance again; per instance, it took ~500ms on every lookup against a hung sidecar.
+            for (int i = 0; i < 2; i++)
             {
-                Name = "test-1",
-                Labels = new Dictionary<string, string>(),
-                Debug = true
-            };
+                var log = new ListLogger();
+                var perCall = new GremlinFailureFlags(null, log, true, endpoint: $"{_wireMockServer.Urls[0]}/experiment", timeoutMs: 50);
 
-            var stopwatch = Stopwatch.StartNew();
-            Experiment[] experiments = impatient.Fetch(failureFlag);
-            stopwatch.Stop();
+                var stopwatch = Stopwatch.StartNew();
+                Assert.Empty(perCall.Fetch(Flag()));
+                stopwatch.Stop();
 
-            Assert.Empty(experiments);
-
-            // A band, not an upper bound. Empty-and-fast is also what "never got off the ground"
-            // looks like, so the lower bound is what proves the request was actually issued and
-            // then abandoned at the deadline rather than failing instantly.
-            Assert.True(
-                stopwatch.ElapsedMilliseconds >= 40 && stopwatch.ElapsedMilliseconds < 1000,
-                $"expected the fetch to be abandoned at its ~50ms deadline, took {stopwatch.ElapsedMilliseconds}ms");
+                // A band, not an upper bound. Empty-and-fast is also what "never got off the ground"
+                // looks like, so the lower bound proves the request was issued and then abandoned at
+                // the deadline rather than failing instantly.
+                Assert.True(
+                    stopwatch.ElapsedMilliseconds >= 40 && stopwatch.ElapsedMilliseconds < 300,
+                    $"expected the fetch to be abandoned at its ~50ms deadline, took {stopwatch.ElapsedMilliseconds}ms");
+                Assert.Contains(log.Errors, m => m.Contains("did not answer within 50ms"));
+            }
         }
 
         [Fact]
@@ -447,29 +382,6 @@ namespace FailureFlags
 
             Assert.NotEmpty(elsewhere.LogEntries);
             Assert.Equal("from-elsewhere", Assert.Single(experiments).Name);
-        }
-
-        [Fact]
-        public void Invoke_ReturnsOnlyTheExperimentsThatFired()
-        {
-            var certain = new Experiment { Name = "certain", Effect = new Dictionary<string, object>(), Rate = 1.0f };
-            var impossible = new Experiment { Name = "impossible", Effect = new Dictionary<string, object>(), Rate = 0f };
-            _wireMockServer
-                .Given(
-                    Request.Create()
-                        .WithPath("/experiment")
-                        .UsingPost())
-                .RespondWith(
-                    Response.Create()
-                        .WithStatusCode(200)
-                        .WithHeader("Content-Type", "application/json")
-                        .WithBody(JsonSerializer.Serialize(new[] { certain, impossible }, jsonOptions)));
-
-            Experiment[] experiments = _gremlinFailureFlags.Invoke(
-                new FailureFlag { Name = "test-1", Labels = new Dictionary<string, string>() },
-                new Mock<IBehavior>().Object);
-
-            Assert.Equal("certain", Assert.Single(experiments).Name);
         }
 
         [Fact]
@@ -514,6 +426,196 @@ namespace FailureFlags
             // rules out AssemblyVersion, which is always four and cannot express the VERSION file's
             // "2.0.0"; the anchored quote rules out a "+<sha>" source revision suffix.
             Assert.Matches(@"""failure-flags-sdk-version"":""failure-flags-net-v\d+\.\d+\.\d+""", body);
+        }
+
+        [Theory]
+        [InlineData(@"""rate"":0,")]
+        [InlineData(@"""rate"":0.25,")]
+        [InlineData(@"""rate"":1.5,")]
+        [InlineData("")]
+        public void Invoke_AppliesEveryExperimentTheSidecarReturns_WhateverItsRate(string rate)
+        {
+            // The sidecar owns Impact Probability. A second roll here delivered rate² in 2.0.0.
+            StubSidecar(@"[{""name"":""served""," + rate + @"""effect"":{}}]");
+            var behaviorMock = new Mock<IBehavior>();
+
+            for (int i = 0; i < 20; i++)
+            {
+                Experiment[] experiments = _gremlinFailureFlags.Invoke(Flag(), behaviorMock.Object);
+                Assert.Equal("served", Assert.Single(experiments).Name);
+            }
+            behaviorMock.Verify(l => l.ApplyBehavior(It.IsAny<Experiment[]>()), Times.Exactly(20));
+        }
+
+        [Fact]
+        public void Invoke_AppliesTheRestOfAnEffect_WhenOneOfItsValuesIsNull()
+        {
+            StubSidecar(@"[{""name"":""half-null"",""rate"":1,""effect"":{""latency"":300,""exception"":null}}]");
+
+            var stopwatch = Stopwatch.StartNew();
+            Experiment[] experiments = _gremlinFailureFlags.Invoke(Flag());
+            stopwatch.Stop();
+
+            Assert.Equal("half-null", Assert.Single(experiments).Name);
+            Assert.True(stopwatch.ElapsedMilliseconds >= 300, $"latency not applied, took {stopwatch.ElapsedMilliseconds}ms");
+        }
+
+        [Fact]
+        public void Invoke_KeepsWellFormedExperiments_WhenAnotherHasNullFields()
+        {
+            StubSidecar(@"[{""name"":null,""guid"":null,""rate"":null,""effect"":null},{""name"":""good"",""rate"":1,""effect"":{""latency"":300}}]");
+
+            var stopwatch = Stopwatch.StartNew();
+            Experiment[] experiments = _gremlinFailureFlags.Invoke(Flag());
+            stopwatch.Stop();
+
+            Assert.Equal(2, experiments.Length);
+            Assert.True(stopwatch.ElapsedMilliseconds >= 300, $"latency not applied, took {stopwatch.ElapsedMilliseconds}ms");
+        }
+
+        [Fact]
+        public void Invoke_ThrowsTheStringEffectAsAFailureFlagExceptionMessage()
+        {
+            StubSidecar(@"[{""name"":""boom"",""rate"":1,""effect"":{""exception"":""timeout, retry later""}}]");
+
+            var exception = Assert.Throws<FailureFlagException>(() => _gremlinFailureFlags.Invoke(Flag()));
+            Assert.Equal("Exception injected by failure flag: timeout, retry later", exception.Message);
+        }
+
+        [Fact]
+        public void Invoke_SendsTheSdksOwnVersionLabel_WhenTheCallerAlreadySetOne()
+        {
+            StubSidecar(@"[{""name"":""served"",""rate"":1,""effect"":{}}]");
+            var flag = new FailureFlag
+            {
+                Name = "test-1",
+                Labels = new Dictionary<string, string> { { "failure-flags-sdk-version", "spoofed" } }
+            };
+
+            Experiment[] experiments = _gremlinFailureFlags.Invoke(flag, new Mock<IBehavior>().Object);
+
+            Assert.Equal("served", Assert.Single(experiments).Name);
+            var body = Assert.Single(_wireMockServer.LogEntries).RequestMessage.Body;
+            Assert.Matches(@"""failure-flags-sdk-version"":""failure-flags-net-v\d+\.\d+\.\d+""", body);
+            Assert.Equal("spoofed", flag.Labels["failure-flags-sdk-version"]);
+        }
+
+        private static FailureFlag Flag()
+        {
+            return new FailureFlag { Name = "test-1", Labels = new Dictionary<string, string>() };
+        }
+
+        [Fact]
+        public async Task InvokeAsync_InjectsLatencyWithoutHoldingPoolThreads()
+        {
+            // The sync Invoke parks a pool thread per impacted request, which slowed unflagged
+            // routes by seconds under load. 200 concurrent 1s delays must leave the pool free.
+            StubSidecar(@"[{""name"":""slow"",""rate"":1,""effect"":{""latency"":1000}}]");
+
+            var all = Stopwatch.StartNew();
+            Task<Experiment[]>[] impacted = Enumerable.Range(0, 200)
+                .Select(_ => _gremlinFailureFlags.InvokeAsync(Flag()))
+                .ToArray();
+
+            await Task.Delay(300);
+            var bystander = Stopwatch.StartNew();
+            await Task.Run(() => { });
+            bystander.Stop();
+
+            await Task.WhenAll(impacted);
+            all.Stop();
+
+            Assert.All(impacted, t => Assert.Single(t.Result));
+            Assert.True(bystander.ElapsedMilliseconds < 200, $"an unrelated work item waited {bystander.ElapsedMilliseconds}ms for a pool thread");
+            Assert.True(all.ElapsedMilliseconds >= 1000, $"latency not applied, took {all.ElapsedMilliseconds}ms");
+        }
+
+        [Fact]
+        public async Task InvokeAsync_DelaysThenThrows_ForTheDefaultBehavior()
+        {
+            StubSidecar(@"[{""name"":""both"",""rate"":1,""effect"":{""latency"":300,""exception"":{""message"":""TestException""}}}]");
+
+            var stopwatch = Stopwatch.StartNew();
+            var exception = await Assert.ThrowsAsync<FailureFlagException>(() => _gremlinFailureFlags.InvokeAsync(Flag()));
+            stopwatch.Stop();
+
+            Assert.Equal("Exception injected by failure flag: TestException", exception.Message);
+            Assert.True(stopwatch.ElapsedMilliseconds >= 300, $"latency not applied before the throw, took {stopwatch.ElapsedMilliseconds}ms");
+        }
+
+        [Fact]
+        public async Task InvokeAsync_RunsASyncOnlyBehaviorSynchronously()
+        {
+            StubSidecar(@"[{""name"":""custom"",""rate"":1,""effect"":{}}]");
+            var behaviorMock = new Mock<IBehavior>();
+
+            await _gremlinFailureFlags.InvokeAsync(Flag(), behaviorMock.Object);
+
+            behaviorMock.Verify(l => l.ApplyBehavior(It.IsAny<Experiment[]>()), Times.Once);
+        }
+
+        [Fact]
+        public async Task InvokeAsync_StopsInjectedLatency_WhenTheCallerCancels()
+        {
+            StubSidecar(@"[{""name"":""long"",""rate"":1,""effect"":{""latency"":10000}}]");
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+
+            var stopwatch = Stopwatch.StartNew();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _gremlinFailureFlags.InvokeAsync(Flag(), null, cancellation.Token));
+            stopwatch.Stop();
+
+            Assert.True(stopwatch.ElapsedMilliseconds < 2000, $"cancellation ignored, took {stopwatch.ElapsedMilliseconds}ms");
+        }
+
+        [Theory]
+        [InlineData(500, "", "answered 500")]
+        [InlineData(200, "<html>not json</html>", "could not be read")]
+        public void Fetch_LogsWhyItReturnedNothing(int status, string body, string expected)
+        {
+            _wireMockServer
+                .Given(Request.Create().WithPath("/experiment").UsingPost())
+                .RespondWith(Response.Create().WithStatusCode(status).WithBody(body));
+            var log = new ListLogger();
+            var flags = new GremlinFailureFlags(null, log, true, endpoint: $"{_wireMockServer.Urls[0]}/experiment", timeoutMs: 5000);
+
+            Assert.Empty(flags.Fetch(Flag()));
+
+            Assert.Contains(log.Errors, m => m.Contains(expected));
+        }
+
+        private void StubSidecar(string body, TimeSpan? delay = null)
+        {
+            var response = Response.Create()
+                .WithStatusCode(200)
+                .WithHeader("Content-Type", "application/json")
+                .WithBody(body);
+            if (delay.HasValue)
+            {
+                response = response.WithDelay(delay.Value);
+            }
+            _wireMockServer
+                .Given(Request.Create().WithPath("/experiment").UsingPost())
+                .RespondWith(response);
+        }
+
+        private sealed class ListLogger : ILogger<GremlinFailureFlags>
+        {
+            public List<string> Errors { get; } = new();
+
+            public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, System.Exception exception, Func<TState, System.Exception, string> formatter)
+            {
+                if (logLevel >= LogLevel.Error)
+                {
+                    lock (Errors)
+                    {
+                        Errors.Add(formatter(state, exception));
+                    }
+                }
+            }
         }
     }
 }
