@@ -1,9 +1,8 @@
 ﻿using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -11,13 +10,14 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace FailureFlags
 {
     /// <summary>
     /// Full implementation of FailureFlags that integrates with Gremlin sidecars and API.
     /// </summary>
-    public class GremlinFailureFlags : IFailureFlags
+    public class GremlinFailureFlags : IAsyncFailureFlags
     {
         private static readonly string VERSION = ResolveVersion();
         public static readonly JsonSerializerOptions JSON_OPTIONS = new()
@@ -63,6 +63,13 @@ namespace FailureFlags
         internal const int DEFAULT_TIMEOUT_MS = 50;
 
         /// <summary>
+        /// Deadline floor for an instance's first lookup, which pays for connection setup and JIT
+        /// (measured at 37-45ms of the 50ms default on an idle machine). Only the first attempt,
+        /// not the first success, so a missing sidecar costs one slow lookup rather than every one.
+        /// </summary>
+        internal const int FIRST_FETCH_TIMEOUT_MS = 500;
+
+        /// <summary>
         /// One client for the process. Constructing an HttpClient per call also constructs a
         /// connection pool per call and leaves the socket in TIME_WAIT on dispose, which exhausts
         /// ephemeral ports on any hot path.
@@ -79,9 +86,9 @@ namespace FailureFlags
         private readonly IBehavior _defaultBehavior;
 
         /// <summary>
-        /// Logger instance used for logging messages.
+        /// Logger instance used for logging messages. <see cref="StderrLogger"/> when none is passed.
         /// </summary>
-        private readonly ILogger<GremlinFailureFlags> _logger;
+        private readonly ILogger _logger;
 
         /// <summary>
         /// Overrides the environment variable FAILURE_FLAGS_ENABLED to enable or disable the SDK for testing purposes.
@@ -100,10 +107,18 @@ namespace FailureFlags
         private readonly TimeSpan _timeout;
 
         /// <summary>
+        /// 0 until this instance's first lookup starts. See <see cref="FIRST_FETCH_TIMEOUT_MS"/>.
+        /// </summary>
+        private int _fetchedOnce;
+
+        /// <summary>
         /// Constructs a new FailureFlags instance.
         /// </summary>
         /// <param name="defaultBehavior">The default behavior to apply to experiments if no behavior is specified.</param>
-        /// <param name="logger">An instance of ILogger used for logging messages.</param>
+        /// <param name="logger">
+        /// Where failures are reported. When null, warnings and errors go to stderr, rate limited.
+        /// Pass NullLogger to silence the SDK entirely.
+        /// </param>
         /// <param name="enabled">Enables the SDK regardless of the FAILURE_FLAGS_ENABLED environment variable.</param>
         /// <param name="endpoint">Sidecar URL. Overrides every environment variable when set.</param>
         /// <param name="timeoutMs">Per-request deadline in milliseconds. Overrides FAILURE_FLAGS_TIMEOUT_MS when set.</param>
@@ -115,14 +130,19 @@ namespace FailureFlags
             string? endpoint = null,
             int? timeoutMs = null)
         {
-            _logger = logger ?? NullLogger<GremlinFailureFlags>.Instance;
+            _logger = (ILogger?)logger ?? StderrLogger.Instance;
             _defaultBehavior = defaultBehavior ?? new DelayedException(_logger);
             _enabled = enabled;
             _endpoint = ResolveEndpoint(
                 endpoint,
                 Environment.GetEnvironmentVariable(FAILURE_FLAGS_ENDPOINT),
                 Environment.GetEnvironmentVariable(GREMLIN_SIDECAR_HOST),
-                Environment.GetEnvironmentVariable(GREMLIN_SIDECAR_PORT));
+                Environment.GetEnvironmentVariable(GREMLIN_SIDECAR_PORT),
+                out string? endpointWarning);
+            if (endpointWarning != null)
+            {
+                _logger.LogWarning("{Warning}", endpointWarning);
+            }
             _timeout = ResolveTimeout(timeoutMs, Environment.GetEnvironmentVariable(FAILURE_FLAGS_TIMEOUT_MS));
             _logger.LogDebug("failure flags will fetch from {Endpoint} with a {TimeoutMs}ms deadline", _endpoint, _timeout.TotalMilliseconds);
         }
@@ -162,11 +182,18 @@ namespace FailureFlags
         /// FAILURE_FLAGS_ENDPOINT, then GREMLIN_SIDECAR_HOST and GREMLIN_SIDECAR_PORT (either may
         /// be set alone), then http://localhost:5032/experiment.
         ///
-        /// A port that is not a number in 1..65535 falls back to the default rather than throwing.
-        /// This is a fail-safe library; bad configuration must not take the application with it.
+        /// GREMLIN_SIDECAR_PORT is the sidecar's own listen address, so it is read in the sidecar's
+        /// host:port form as well as a bare port:
+        ///
+        ///   5099 | :5099 | 0.0.0.0:5099  ->  localhost:5099   (listen-any is not a dial target)
+        ///   sidecar:5099 | [::1]:5099    ->  that host, unless GREMLIN_SIDECAR_HOST is set
+        ///
+        /// Anything else falls back to the default port with a warning rather than throwing. This is a
+        /// fail-safe library; bad configuration must not take the application with it.
         /// </summary>
-        internal static string ResolveEndpoint(string? explicitEndpoint, string? endpointVariable, string? hostVariable, string? portVariable)
+        internal static string ResolveEndpoint(string? explicitEndpoint, string? endpointVariable, string? hostVariable, string? portVariable, out string? warning)
         {
+            warning = null;
             if (!string.IsNullOrWhiteSpace(explicitEndpoint))
             {
                 return explicitEndpoint!.Trim();
@@ -176,16 +203,51 @@ namespace FailureFlags
                 return endpointVariable!.Trim();
             }
 
-            string host = string.IsNullOrWhiteSpace(hostVariable) ? DEFAULT_HOST : hostVariable!.Trim();
+            string? hostFromPort = null;
             int port = DEFAULT_PORT;
-            if (!string.IsNullOrWhiteSpace(portVariable)
-                && int.TryParse(portVariable!.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPort)
-                && parsedPort > 0
-                && parsedPort <= 65535)
+            if (!string.IsNullOrWhiteSpace(portVariable))
             {
-                port = parsedPort;
+                if (TryParseAddress(portVariable!.Trim(), out hostFromPort, out int parsedPort))
+                {
+                    port = parsedPort;
+                }
+                else
+                {
+                    warning = $"{GREMLIN_SIDECAR_PORT}=\"{portVariable}\" is neither a port nor host:port; using {DEFAULT_PORT}";
+                }
             }
+
+            string host = !string.IsNullOrWhiteSpace(hostVariable) ? hostVariable!.Trim()
+                : !string.IsNullOrEmpty(hostFromPort) ? hostFromPort!
+                : DEFAULT_HOST;
             return $"http://{host}:{port}/experiment";
+        }
+
+        /// <summary>
+        /// Parses "port" or "[host]:port". A listen-any host comes back as null.
+        /// </summary>
+        private static bool TryParseAddress(string value, out string? host, out int port)
+        {
+            int colon = value.LastIndexOf(':');
+            host = colon < 0 ? null : value.Substring(0, colon);
+            string portPart = colon < 0 ? value : value.Substring(colon + 1);
+
+            // An unbracketed IPv6 host ("::1:5099") has no unambiguous port.
+            bool hostOk = host == null || host.IndexOf(':') < 0 || (host.StartsWith("[") && host.EndsWith("]"));
+            if (!hostOk
+                || !int.TryParse(portPart, NumberStyles.None, CultureInfo.InvariantCulture, out port)
+                || port < 1
+                || port > 65535)
+            {
+                host = null;
+                port = 0;
+                return false;
+            }
+            if (host == "" || host == "0.0.0.0" || host == "[::]")
+            {
+                host = null;
+            }
+            return true;
         }
 
         /// <summary>
@@ -236,85 +298,60 @@ namespace FailureFlags
             return Invoke(flag, null);
         }
 
+        /// <summary>
+        /// Fetches and applies experiments synchronously. This blocks the calling thread for the
+        /// lookup and for any injected latency; on a shared thread pool prefer <see cref="InvokeAsync"/>.
+        /// </summary>
         /// <inheritdoc />
         public Experiment[] Invoke(FailureFlag flag, IBehavior? behavior)
         {
-            if (!IsEnabled())
+            Experiment[] experiments = Fetch(flag);
+            if (experiments.Length > 0)
             {
-                return Array.Empty<Experiment>();
+                // No probability roll here. The sidecar already applies Impact Probability per
+                // lookup, so rolling again delivers rate². Whatever the sidecar returns, we apply.
+                (behavior ?? _defaultBehavior).ApplyBehavior(experiments);
             }
-            if (flag == null)
-            {
-                return Array.Empty<Experiment>();
-            }
-            if (flag.Debug)
-            {
-                _logger.LogInformation("ifExperimentActive: name: {Name}, labels: {Labels}", flag.Name, flag.Labels);
-            }
+            return experiments;
+        }
 
-            Experiment[] activeExperiments;
-            try
+        /// <inheritdoc />
+        public async Task<Experiment[]> InvokeAsync(FailureFlag flag, IBehavior? behavior = null, CancellationToken cancellationToken = default)
+        {
+            Experiment[] experiments = await FetchAsync(flag, cancellationToken).ConfigureAwait(false);
+            if (experiments.Length > 0)
             {
-                activeExperiments = Fetch(flag);
-            }
-            catch (System.Exception e)
-            {
-                if (flag.Debug)
+                IBehavior chosen = behavior ?? _defaultBehavior;
+                if (chosen is IAsyncBehavior asyncBehavior)
                 {
-                    _logger.LogInformation($"unable to fetch experiments {e.Message}");
+                    await asyncBehavior.ApplyBehaviorAsync(experiments, cancellationToken).ConfigureAwait(false);
                 }
-                return Array.Empty<Experiment>();
-            }
-
-            if (activeExperiments == null)
-            {
-                if (flag.Debug)
+                else
                 {
-                    _logger.LogInformation("no experiment for name: {Name}, labels: {Labels}", flag.Name, flag.Labels);
-                }
-                return Array.Empty<Experiment>();
-            }
-
-            if (flag.Debug)
-            {
-                _logger.LogInformation("{Count} fetched experiments", activeExperiments.Length);
-            }
-
-            // One roll per experiment. A single roll compared against every rate makes experiments
-            // that are supposed to be statistically independent perfectly correlated.
-            List<Experiment> filteredExperiments = new(activeExperiments.Length);
-            foreach (var e in activeExperiments)
-            {
-                if (e.Rate > 0 && e.Rate <= 1 && Rng.NextDouble() < e.Rate)
-                {
-                    filteredExperiments.Add(e);
+                    chosen.ApplyBehavior(experiments);
                 }
             }
-
-            if (filteredExperiments.Count <= 0)
-            {
-                return Array.Empty<Experiment>();
-            }
-
-            Experiment[] experiments = filteredExperiments.ToArray();
-            (behavior ?? _defaultBehavior).ApplyBehavior(experiments);
             return experiments;
         }
 
         /// <inheritdoc />
         public Experiment[] Fetch(FailureFlag flag)
         {
-            if (!IsEnabled())
-            {
-                return Array.Empty<Experiment>();
-            }
-            if (flag == null)
+            // Sync over async is safe here: every await below and inside HttpClient uses
+            // ConfigureAwait(false), so nothing is posted back to a captured context. See ARCHITECTURE.md.
+            return FetchAsync(flag, CancellationToken.None).GetAwaiter().GetResult();
+        }
+
+        /// <inheritdoc />
+        public async Task<Experiment[]> FetchAsync(FailureFlag flag, CancellationToken cancellationToken = default)
+        {
+            if (!IsEnabled() || flag == null)
             {
                 return Array.Empty<Experiment>();
             }
             if (string.IsNullOrEmpty(flag.Name))
             {
-                _logger.LogInformation("Invalid failure flag name {Name}", flag.Name);
+                _logger.LogWarning("Failure flag has no name; skipping the lookup");
                 return Array.Empty<Experiment>();
             }
 
@@ -335,39 +372,62 @@ namespace FailureFlags
                 _logger.LogInformation("fetching experiments for: name: {Name}, labels: {Labels}", payload.Name, payload.Labels);
             }
 
+            TimeSpan deadline = Interlocked.Exchange(ref _fetchedOnce, 1) == 0 && _timeout.TotalMilliseconds < FIRST_FETCH_TIMEOUT_MS
+                ? TimeSpan.FromMilliseconds(FIRST_FETCH_TIMEOUT_MS)
+                : _timeout;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(deadline);
+
+            Experiment[] experiments;
             try
             {
-                using var cancellation = new CancellationTokenSource(_timeout);
                 using var request = new HttpRequestMessage(HttpMethod.Post, _endpoint)
                 {
-                    Content = new StringContent(JsonSerializer.Serialize(payload, JSON_OPTIONS), Encoding.UTF8, "application/json")
+                    Content = new StringContent(JsonSerializer.Serialize(payload, FailureFlagsJsonContext.Default.FailureFlag), Encoding.UTF8, "application/json")
                 };
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
-                using HttpResponseMessage response = _http.SendAsync(request, cancellation.Token).Result;
-                if (response.StatusCode == System.Net.HttpStatusCode.NoContent)
+                using HttpResponseMessage response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
+                if (response.StatusCode == HttpStatusCode.NoContent)
                 {
-                    return Array.Empty<Experiment>();
+                    experiments = Array.Empty<Experiment>();
                 }
                 else if (response.IsSuccessStatusCode)
                 {
-                    Experiment[]? experiments = response.Content.ReadFromJsonAsync<Experiment[]>(JSON_OPTIONS, cancellation.Token).Result;
-                    return experiments ?? Array.Empty<Experiment>();
+                    experiments = await response.Content.ReadFromJsonAsync(FailureFlagsJsonContext.Default.ExperimentArray, timeout.Token).ConfigureAwait(false)
+                        ?? Array.Empty<Experiment>();
                 }
+                else
+                {
+                    _logger.LogError("Failure Flags sidecar at {Endpoint} answered {StatusCode}; no experiments applied", _endpoint, (int)response.StatusCode);
+                    return Array.Empty<Experiment>();
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogError("Failure Flags sidecar at {Endpoint} did not answer within {TimeoutMs}ms; no experiments applied", _endpoint, deadline.TotalMilliseconds);
+                return Array.Empty<Experiment>();
             }
             catch (JsonException e)
             {
-                _logger.LogError($"Unable to serialize or deserialize: {e.Message}");
-            }
-            catch (IOException e)
-            {
-                _logger.LogError($"IOException during HTTP call to Gremlin co - process: {e.Message}");
+                _logger.LogError("Failure Flags sidecar at {Endpoint} sent a response that could not be read; no experiments applied: {Error}", _endpoint, e.Message);
+                return Array.Empty<Experiment>();
             }
             catch (System.Exception e)
             {
-                _logger.LogError($"Something went wrong when sending request: {e.Message}");
+                _logger.LogError("Failure Flags sidecar at {Endpoint} could not be reached; no experiments applied: {Error}", _endpoint, e.Message);
+                return Array.Empty<Experiment>();
             }
-            return Array.Empty<Experiment>();
+
+            if (flag.Debug)
+            {
+                _logger.LogInformation("{Count} fetched experiments", experiments.Length);
+            }
+            return experiments;
         }
     }
 }

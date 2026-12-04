@@ -3,13 +3,13 @@ using Microsoft.Extensions.Logging.Abstractions;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace FailureFlags
 {
     /// <summary>
-    /// Latency calls Thread.sleep for some duration as specified by the "latency" property in an Effect statement for each
+    /// Latency waits (Thread.Sleep, or Task.Delay when async) for some duration as specified by the "latency" property in an Effect statement for each
     /// experiment in a provided list of experiments. This implementation supports the following statement forms:
     ///
     /// 1. An object form with a required "ms" property and an optional "jitter" property, each in milliseconds.
@@ -45,7 +45,7 @@ namespace FailureFlags
     ///  ...
     /// }
     /// </example>
-    public class Latency : IBehavior
+    public class Latency : IAsyncBehavior
     {
         private readonly ILogger _logger;
 
@@ -60,37 +60,60 @@ namespace FailureFlags
 
         public void ApplyBehavior(Experiment[] experiments)
         {
-            var latencies = experiments
-                .Where(experiment => experiment.Effect.ContainsKey("latency"))
-                .Select(experiment => experiment.Effect["latency"])
-                .Where(latency => latency != null)
-                .ToList();
-
-            foreach (var latency in latencies)
+            foreach (int ms in Delays(experiments))
             {
-                if (latency is Dictionary<string, object> latencyMap)
-                {
-                    ApplyObjectForm(latencyMap);
-                }
-                else if (TryScalarMilliseconds(latency, "latency", out int latencyToInject))
-                {
-                    Timeout(latencyToInject);
-                }
+                Timeout(ms);
             }
         }
 
-        private void ApplyObjectForm(Dictionary<string, object> latencyMap)
+        public async Task ApplyBehaviorAsync(Experiment[] experiments, CancellationToken cancellationToken = default)
         {
+            foreach (int ms in Delays(experiments))
+            {
+                await DelayAsync(ms, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Every delay the experiments ask for, validated before any of them is applied.
+        /// </summary>
+        private List<int> Delays(Experiment[] experiments)
+        {
+            var delays = new List<int>();
+            foreach (var experiment in experiments)
+            {
+                if (!experiment.Effect.TryGetValue("latency", out var latency))
+                {
+                    continue;
+                }
+                if (latency is Dictionary<string, object> latencyMap)
+                {
+                    if (TryObjectForm(latencyMap, out int ms))
+                    {
+                        delays.Add(ms);
+                    }
+                }
+                else if (TryScalarMilliseconds(latency, "latency", out int ms))
+                {
+                    delays.Add(ms);
+                }
+            }
+            return delays;
+        }
+
+        private bool TryObjectForm(Dictionary<string, object> latencyMap, out int milliseconds)
+        {
+            milliseconds = 0;
             if (!latencyMap.TryGetValue("ms", out var ms))
             {
                 _logger.LogWarning(
                     "latency effect has no \"ms\" property, injecting nothing; its properties were: {Properties}",
                     string.Join(", ", latencyMap.Keys));
-                return;
+                return false;
             }
             if (!TryScalarMilliseconds(ms, "latency ms", out int latencyToInject))
             {
-                return;
+                return false;
             }
 
             // Jitter is optional. Requiring it means {"latency": {"ms": 500}} injects nothing at all.
@@ -100,7 +123,10 @@ namespace FailureFlags
                 TryScalarMilliseconds(jitter, "latency jitter", out jitterMs);
             }
 
-            Timeout(latencyToInject + (jitterMs <= 0 ? 0 : (int)(Rng.NextDouble() * jitterMs)));
+            // long, then clamp: ms near Int32.MaxValue plus jitter would otherwise wrap negative.
+            long total = latencyToInject + (long)(Rng.NextDouble() * jitterMs);
+            milliseconds = (int)Math.Min(total, int.MaxValue);
+            return true;
         }
 
         /// <summary>
@@ -134,7 +160,7 @@ namespace FailureFlags
         }
 
         /// <summary>
-        /// Pure conversion to whole milliseconds.
+        /// Pure conversion to whole, non-negative milliseconds.
         ///
         /// Accepts more than <see cref="int"/> deliberately: EffectConverter maps a JSON number to
         /// int only when TryGetInt32 succeeds and to double otherwise, so {"ms": 1000.0} and
@@ -145,8 +171,7 @@ namespace FailureFlags
             switch (value)
             {
                 case int i:
-                    milliseconds = i;
-                    return true;
+                    return TryFromDouble(i, out milliseconds);
                 case long l:
                     return TryFromDouble(l, out milliseconds);
                 case double d:
@@ -154,11 +179,6 @@ namespace FailureFlags
                 case float f:
                     return TryFromDouble(f, out milliseconds);
                 case string s:
-                    if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
-                    {
-                        milliseconds = parsed;
-                        return true;
-                    }
                     if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedDouble))
                     {
                         return TryFromDouble(parsedDouble, out milliseconds);
@@ -173,13 +193,23 @@ namespace FailureFlags
 
         private static bool TryFromDouble(double value, out int milliseconds)
         {
-            if (double.IsNaN(value) || value < int.MinValue || value > int.MaxValue)
+            // Negative is rejected, not clamped: -1 is Timeout.Infinite to both Thread.Sleep and
+            // Task.Delay, so a typo in an experiment would park the request forever.
+            if (double.IsNaN(value) || value < 0 || value > int.MaxValue)
             {
                 milliseconds = 0;
                 return false;
             }
             milliseconds = (int)value;
             return true;
+        }
+
+        /// <summary>
+        /// Async counterpart of <see cref="Timeout"/>. Holds no thread while it waits.
+        /// </summary>
+        protected virtual Task DelayAsync(int ms, CancellationToken cancellationToken)
+        {
+            return Task.Delay(ms, cancellationToken);
         }
 
         protected virtual void Timeout(int ms)

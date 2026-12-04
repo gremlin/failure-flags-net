@@ -248,6 +248,10 @@ namespace FailureFlags
         [InlineData(true)]
         [InlineData(null)]
         [InlineData(3000000000.0)] // above Int32.MaxValue
+        [InlineData(-1)] // Timeout.Infinite: would park the thread forever
+        [InlineData(-100)]
+        [InlineData("-1")]
+        [InlineData(-0.5)]
         public void TryToMilliseconds_RejectsWhatItCannotConvert(object value)
         {
             Assert.False(Latency.TryToMilliseconds(value, out int milliseconds));
@@ -290,14 +294,16 @@ namespace FailureFlags
                         Rate = 1.0f,
                         Effect = new Dictionary<string, object>
                         {
-                            { "latency", -100 }
+                            { "latency", -1 }
                         }
                     }
                 };
             var latencyBehavior = new Latency();
 
-            // Act & Assert
+            // Act & Assert. -1 is Timeout.Infinite; the bound proves it threw instead of sleeping.
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             Assert.Throws<FailureFlagException>(() => latencyBehavior.ApplyBehavior(experiments));
+            Assert.True(stopwatch.ElapsedMilliseconds < 1000);
         }
     }
 }

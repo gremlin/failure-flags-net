@@ -49,9 +49,11 @@ namespace FailureFlags
         public string? Guid { get; set; }
 
         /// <summary>
-        /// Rate of the experiment.
+        /// Impact Probability of the experiment. Informational: the sidecar applies it before
+        /// returning the experiment, so the SDK does not roll against it again.
         /// </summary>
         [JsonPropertyName("rate")]
+        [JsonConverter(typeof(NullAsZeroConverter))]
         public float Rate { get; set; }
 
         /// <summary>
@@ -59,6 +61,13 @@ namespace FailureFlags
         /// </summary>
         [JsonPropertyName("effect")]
         [JsonConverter(typeof(EffectConverter))]
-        public Dictionary<string, object> Effect { get; set; } = new Dictionary<string, object>();
+        public Dictionary<string, object> Effect
+        {
+            get => _effect;
+            // JSON null lands here; behaviors index into this unconditionally.
+            set => _effect = value ?? new Dictionary<string, object>();
+        }
+
+        private Dictionary<string, object> _effect = new Dictionary<string, object>();
     }
 }

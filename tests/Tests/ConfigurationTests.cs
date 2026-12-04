@@ -34,7 +34,7 @@ namespace FailureFlags
         [Fact]
         public void ResolveEndpoint_DefaultsToLocalhost5032()
         {
-            Assert.Equal("http://localhost:5032/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, null, null));
+            Assert.Equal("http://localhost:5032/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, null, null, out _));
         }
 
         [Fact]
@@ -44,7 +44,7 @@ namespace FailureFlags
                 "http://explicit:1/experiment",
                 "http://from-endpoint-var:2/experiment",
                 "from-host-var",
-                "3");
+                "3", out _);
 
             Assert.Equal("http://explicit:1/experiment", endpoint);
         }
@@ -56,7 +56,7 @@ namespace FailureFlags
                 null,
                 "http://from-endpoint-var:2/experiment",
                 "from-host-var",
-                "3");
+                "3", out _);
 
             Assert.Equal("http://from-endpoint-var:2/experiment", endpoint);
         }
@@ -64,13 +64,13 @@ namespace FailureFlags
         [Fact]
         public void ResolveEndpoint_AcceptsHostAlone()
         {
-            Assert.Equal("http://sidecar:5032/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, "sidecar", null));
+            Assert.Equal("http://sidecar:5032/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, "sidecar", null, out _));
         }
 
         [Fact]
         public void ResolveEndpoint_AcceptsPortAlone()
         {
-            Assert.Equal("http://localhost:9999/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, null, "9999"));
+            Assert.Equal("http://localhost:9999/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, null, "9999", out _));
         }
 
         [Theory]
@@ -78,10 +78,42 @@ namespace FailureFlags
         [InlineData("0")]
         [InlineData("-1")]
         [InlineData("65536")]
-        [InlineData("")]
-        public void ResolveEndpoint_FallsBackToTheDefaultPort_WhenPortIsUnusable(string port)
+        [InlineData("host:")]
+        [InlineData("host:port")]
+        [InlineData("::1:5099")]
+        public void ResolveEndpoint_FallsBackToTheDefaultPortWithAWarning_WhenPortIsUnusable(string port)
         {
-            Assert.Equal("http://localhost:5032/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, null, port));
+            Assert.Equal("http://localhost:5032/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, null, port, out string warning));
+            Assert.Contains(port, warning);
+        }
+
+        [Fact]
+        public void ResolveEndpoint_TreatsAnEmptyPortAsUnset()
+        {
+            Assert.Equal("http://localhost:5032/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, null, " ", out string warning));
+            Assert.Null(warning);
+        }
+
+        // GREMLIN_SIDECAR_PORT is the sidecar's listen address, documented as host:port. One value set
+        // on both containers must link them.
+        [Theory]
+        [InlineData("5099", "http://localhost:5099/experiment")]
+        [InlineData(":5099", "http://localhost:5099/experiment")]
+        [InlineData("localhost:5099", "http://localhost:5099/experiment")]
+        [InlineData("0.0.0.0:5099", "http://localhost:5099/experiment")]
+        [InlineData("[::]:5099", "http://localhost:5099/experiment")]
+        [InlineData("sidecar:5099", "http://sidecar:5099/experiment")]
+        [InlineData("[::1]:5099", "http://[::1]:5099/experiment")]
+        public void ResolveEndpoint_AcceptsTheSidecarsOwnPortFormats(string port, string expected)
+        {
+            Assert.Equal(expected, GremlinFailureFlags.ResolveEndpoint(null, null, null, port, out string warning));
+            Assert.Null(warning);
+        }
+
+        [Fact]
+        public void ResolveEndpoint_PrefersTheHostVariableOverAHostInThePortVariable()
+        {
+            Assert.Equal("http://explicit:5099/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, "explicit", "sidecar:5099", out _));
         }
 
         [Fact]

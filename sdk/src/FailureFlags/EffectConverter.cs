@@ -31,13 +31,18 @@ namespace FailureFlags
                 }
                 string propertyName = reader.GetString() ?? throw new JsonException("Property name is null");
                 reader.Read();
-                object value = ReadValue(ref reader) ?? throw new JsonException("Value is null");
-                dictionary.Add(propertyName, value);
+                // null means absent. Throwing here would fail the whole response, discarding every
+                // well-formed experiment served alongside this one.
+                object? value = ReadValue(ref reader, options);
+                if (value != null)
+                {
+                    dictionary[propertyName] = value;
+                }
             }
             return dictionary;
         }
 
-        private object? ReadValue(ref Utf8JsonReader reader)
+        private object? ReadValue(ref Utf8JsonReader reader, JsonSerializerOptions options)
         {
             switch (reader.TokenType)
             {
@@ -50,12 +55,12 @@ namespace FailureFlags
                     }
                     return reader.GetDouble();
                 case JsonTokenType.StartObject:
-                    return Read(ref reader, typeof(Dictionary<string, object>), GremlinFailureFlags.JSON_OPTIONS);
+                    return Read(ref reader, typeof(Dictionary<string, object>), options);
                 case JsonTokenType.StartArray:
                     var list = new List<object>();
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                     {
-                        var value = ReadValue(ref reader);
+                        var value = ReadValue(ref reader, options);
                         if (value != null)
                         {
                             list.Add(value);
@@ -66,6 +71,8 @@ namespace FailureFlags
                     return true;
                 case JsonTokenType.False:
                     return false;
+                case JsonTokenType.Null:
+                    return null;
                 default:
                     throw new JsonException();
             }
@@ -91,8 +98,14 @@ namespace FailureFlags
                 case int i:
                     writer.WriteNumberValue(i);
                     break;
+                case long l:
+                    writer.WriteNumberValue(l);
+                    break;
                 case double d:
                     writer.WriteNumberValue(d);
+                    break;
+                case float f:
+                    writer.WriteNumberValue(f);
                     break;
                 case bool b:
                     writer.WriteBooleanValue(b);
@@ -112,8 +125,8 @@ namespace FailureFlags
                     writer.WriteEndArray();
                     break;
                 default:
-                    JsonSerializer.Serialize(writer, value, options);
-                    break;
+                    // Not reflection serialization: it is unavailable under trimming and Native AOT.
+                    throw new JsonException($"effect values must be JSON shapes, not {value.GetType().Name}");
             }
         }
     }
