@@ -316,40 +316,37 @@ namespace FailureFlags
         }
 
         [Fact]
-        public void Fetch_GivesTheFirstLookupExtraTime_ThenHoldsTheDeadline()
+        public void Fetch_HoldsTheDeadline_ForEveryClientAfterTheProcesssFirstLookup()
         {
             // Without an explicit timeout HttpClient's 100 second default governs, and the measured
             // cost of the fail-safe path was 4.3 seconds even when the OS refused the connection
             // outright. Assert on elapsed time, not on "it returned empty" -- it returns empty
             // whether it worked perfectly or failed completely.
             StubSidecar(@"[{""name"":""slow"",""rate"":1,""effect"":{}}]", TimeSpan.FromSeconds(2));
-            var log = new ListLogger();
-            var impatient = new GremlinFailureFlags(
-                null,
-                log,
-                true,
-                endpoint: $"{_wireMockServer.Urls[0]}/experiment",
-                timeoutMs: 50);
 
-            // The first lookup pays for connection setup and JIT, so it gets a longer deadline.
-            var first = Stopwatch.StartNew();
-            Assert.Empty(impatient.Fetch(Flag()));
-            first.Stop();
+            // Spend the process's first-lookup allowance, if no other test has yet.
+            new GremlinFailureFlags(null, new ListLogger(), true, endpoint: $"{_wireMockServer.Urls[0]}/experiment", timeoutMs: 50)
+                .Fetch(Flag());
 
-            var second = Stopwatch.StartNew();
-            Assert.Empty(impatient.Fetch(Flag()));
-            second.Stop();
+            // A fresh client per call is the pattern the docs invite. It must not get the
+            // allowance again; per instance, it took ~500ms on every lookup against a hung sidecar.
+            for (int i = 0; i < 2; i++)
+            {
+                var log = new ListLogger();
+                var perCall = new GremlinFailureFlags(null, log, true, endpoint: $"{_wireMockServer.Urls[0]}/experiment", timeoutMs: 50);
 
-            // Bands, not upper bounds. Empty-and-fast is also what "never got off the ground"
-            // looks like, so the lower bound proves the request was issued and then abandoned at
-            // the deadline rather than failing instantly.
-            Assert.True(
-                first.ElapsedMilliseconds >= 450 && first.ElapsedMilliseconds < 1500,
-                $"expected the first fetch to be abandoned at ~{GremlinFailureFlags.FIRST_FETCH_TIMEOUT_MS}ms, took {first.ElapsedMilliseconds}ms");
-            Assert.True(
-                second.ElapsedMilliseconds >= 40 && second.ElapsedMilliseconds < 1000,
-                $"expected the fetch to be abandoned at its ~50ms deadline, took {second.ElapsedMilliseconds}ms");
-            Assert.Contains(log.Errors, m => m.Contains("did not answer within 50ms"));
+                var stopwatch = Stopwatch.StartNew();
+                Assert.Empty(perCall.Fetch(Flag()));
+                stopwatch.Stop();
+
+                // A band, not an upper bound. Empty-and-fast is also what "never got off the ground"
+                // looks like, so the lower bound proves the request was issued and then abandoned at
+                // the deadline rather than failing instantly.
+                Assert.True(
+                    stopwatch.ElapsedMilliseconds >= 40 && stopwatch.ElapsedMilliseconds < 300,
+                    $"expected the fetch to be abandoned at its ~50ms deadline, took {stopwatch.ElapsedMilliseconds}ms");
+                Assert.Contains(log.Errors, m => m.Contains("did not answer within 50ms"));
+            }
         }
 
         [Fact]
@@ -483,6 +480,24 @@ namespace FailureFlags
 
             var exception = Assert.Throws<FailureFlagException>(() => _gremlinFailureFlags.Invoke(Flag()));
             Assert.Equal("Exception injected by failure flag: timeout, retry later", exception.Message);
+        }
+
+        [Fact]
+        public void Invoke_SendsTheSdksOwnVersionLabel_WhenTheCallerAlreadySetOne()
+        {
+            StubSidecar(@"[{""name"":""served"",""rate"":1,""effect"":{}}]");
+            var flag = new FailureFlag
+            {
+                Name = "test-1",
+                Labels = new Dictionary<string, string> { { "failure-flags-sdk-version", "spoofed" } }
+            };
+
+            Experiment[] experiments = _gremlinFailureFlags.Invoke(flag, new Mock<IBehavior>().Object);
+
+            Assert.Equal("served", Assert.Single(experiments).Name);
+            var body = Assert.Single(_wireMockServer.LogEntries).RequestMessage.Body;
+            Assert.Matches(@"""failure-flags-sdk-version"":""failure-flags-net-v\d+\.\d+\.\d+""", body);
+            Assert.Equal("spoofed", flag.Labels["failure-flags-sdk-version"]);
         }
 
         private static FailureFlag Flag()

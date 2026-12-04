@@ -107,6 +107,9 @@ namespace FailureFlags
                 case float f:
                     writer.WriteNumberValue(f);
                     break;
+                case decimal m:
+                    writer.WriteNumberValue(m);
+                    break;
                 case bool b:
                     writer.WriteBooleanValue(b);
                     break;
@@ -116,9 +119,9 @@ namespace FailureFlags
                 case Dictionary<string, object> dict:
                     Write(writer, dict, options);
                     break;
-                case List<object> list:
+                case IEnumerable<object> items:
                     writer.WriteStartArray();
-                    foreach (var item in list)
+                    foreach (var item in items)
                     {
                         WriteValue(writer, item, options);
                     }

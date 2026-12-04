@@ -63,5 +63,17 @@ namespace FailureFlags
 
             Assert.Equal(new[] { "Error: FailureFlags: still broken 1", "Error: FailureFlags: still broken 3" }, Lines());
         }
+    
+        [Fact]
+        public void NeverThrows_WhenStderrIsGone()
+        {
+            var closed = new StringWriter();
+            closed.Dispose();
+            var logger = new StderrLogger(() => _now, closed);
+
+            var exception = Record.Exception(() => logger.LogError("sidecar unreachable"));
+
+            Assert.Null(exception);
+        }
     }
 }

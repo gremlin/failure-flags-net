@@ -21,8 +21,8 @@
 
 ## Smaller items
 
-- **First-lookup grace is a guess.** `FIRST_FETCH_TIMEOUT_MS` is 500ms based on 37-45ms measured on
-  an idle 10-CPU container. Measure a cold, CPU-limited pod and tune it.
+- **First-lookup grace is a guess.** `FIRST_FETCH_TIMEOUT_MS` is 500ms based on 37-45ms untrimmed and
+  128ms trimmed, measured on an idle 10-CPU container. Measure a cold, CPU-limited pod and tune it.
 - **Consider `netstandard2.0` in place of `net48`** for wider reach. Untested. The `Reflection.Emit`
   blocker is gone as of 2.1.0.
 - **CI does not exist.** `FailureFlags.sln` lists a `.circleci/config.yml` in its solution items that

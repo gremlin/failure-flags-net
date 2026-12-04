@@ -86,10 +86,15 @@ context that captures continuations and never runs them; 275ms, no deadlock, zer
 posted. Do not restructure it on deadlock grounds, and **do not add an `await` without
 `ConfigureAwait(false)`**, which would make it one.
 
-The first lookup on each instance gets a 500ms deadline (`FIRST_FETCH_TIMEOUT_MS`) instead of the
+The first lookup in the process gets a 500ms deadline (`FIRST_FETCH_TIMEOUT_MS`) instead of the
 configured one. It pays for connection setup and JIT, measured at 37-45ms of the 50ms default on an
-idle machine. That applies to the first *attempt*, not the first success, so a missing sidecar costs
-one slow lookup rather than every one.
+idle machine and 128ms in a trimmed publish. That applies to the first *attempt*, not the first
+success, so a missing sidecar costs one slow lookup rather than every one.
+
+The allowance is **per process** (`static _fetchedOnce`), because what it pays for is: the connection
+lives in the static `HttpClient`, and JIT happens once. Per instance, a client constructed per call,
+which nothing in the docs discourages, got 500ms on every lookup against a hung sidecar instead of
+50ms.
 
 Serialization uses the source-generated `FailureFlagsJsonContext`, never reflection. Reflection-based
 `System.Text.Json` is disabled under trimming and Native AOT, and because of the fail-safe contract

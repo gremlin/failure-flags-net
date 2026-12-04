@@ -220,8 +220,9 @@ Also in this release:
 - Trimmed and Native AOT publishes work. Previously they silently never reached the sidecar.
 - A JSON `null` in an experiment (an effect value, `rate`, `effect` itself) no longer discards every
   experiment in the response.
-- An instance's first lookup gets a 500ms deadline instead of 50ms, to cover connection setup and
-  JIT, which measured at 37-45ms on an idle machine.
+- The first lookup in the process gets a 500ms deadline instead of 50ms, to cover connection setup and
+  JIT, which measured at 37-45ms on an idle machine and 128ms in a trimmed publish. Every later
+  lookup, on any client, gets the configured deadline.
 
 
 ### 2.0.0

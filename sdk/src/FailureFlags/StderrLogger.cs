@@ -56,9 +56,21 @@ namespace FailureFlags
                     due = now - last >= Window;
                     return due ? now : last;
                 });
-            if (due)
+            if (!due)
+            {
+                return;
+            }
+            // Best effort. This logs from inside FetchAsync's catch blocks, so a throw here would
+            // turn "sidecar unreachable" into an exception in the caller's request.
+            try
             {
                 _out.WriteLine($"{logLevel}: FailureFlags: {message}");
+            }
+            catch (IOException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
 

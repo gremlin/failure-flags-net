@@ -116,6 +116,17 @@ namespace FailureFlags
             Assert.Equal("http://explicit:5099/experiment", GremlinFailureFlags.ResolveEndpoint(null, null, "explicit", "sidecar:5099", out _));
         }
 
+        [Theory]
+        [InlineData(true, 50, 500)]   // the process's first lookup pays for connection setup and JIT
+        [InlineData(false, 50, 50)]   // every later one, on any client, gets what was configured
+        [InlineData(true, 2000, 2000)] // a floor, never a cut
+        public void ResolveDeadline_RaisesOnlyTheProcesssFirstLookupToTheFloor(bool first, int configuredMs, int expectedMs)
+        {
+            Assert.Equal(
+                TimeSpan.FromMilliseconds(expectedMs),
+                GremlinFailureFlags.ResolveDeadline(first, TimeSpan.FromMilliseconds(configuredMs)));
+        }
+
         [Fact]
         public void ResolveTimeout_DefaultsTo50Milliseconds()
         {

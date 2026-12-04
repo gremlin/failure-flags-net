@@ -63,8 +63,8 @@ namespace FailureFlags
         internal const int DEFAULT_TIMEOUT_MS = 50;
 
         /// <summary>
-        /// Deadline floor for an instance's first lookup, which pays for connection setup and JIT
-        /// (measured at 37-45ms of the 50ms default on an idle machine). Only the first attempt,
+        /// Deadline floor for the process's first lookup, which pays for connection setup and JIT
+        /// (37-45ms untrimmed, 128ms trimmed, against the 50ms default). Only the first attempt,
         /// not the first success, so a missing sidecar costs one slow lookup rather than every one.
         /// </summary>
         internal const int FIRST_FETCH_TIMEOUT_MS = 500;
@@ -79,6 +79,13 @@ namespace FailureFlags
         /// this client is shared by all of them.
         /// </summary>
         private static readonly HttpClient _http = new() { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+
+        /// <summary>
+        /// 0 until the process's first lookup starts. Static because what it pays for, the
+        /// connection in <see cref="_http"/> and the JIT, is per process. Per instance, a client
+        /// constructed per call would take the long deadline on every lookup against a hung sidecar.
+        /// </summary>
+        private static int _fetchedOnce;
 
         /// <summary>
         /// Default behavior to apply to experiments if no behavior is specified.
@@ -106,10 +113,6 @@ namespace FailureFlags
         /// </summary>
         private readonly TimeSpan _timeout;
 
-        /// <summary>
-        /// 0 until this instance's first lookup starts. See <see cref="FIRST_FETCH_TIMEOUT_MS"/>.
-        /// </summary>
-        private int _fetchedOnce;
 
         /// <summary>
         /// Constructs a new FailureFlags instance.
@@ -270,6 +273,16 @@ namespace FailureFlags
         }
 
         /// <summary>
+        /// The deadline for one lookup: the configured one, raised to
+        /// <see cref="FIRST_FETCH_TIMEOUT_MS"/> for the first lookup in the process.
+        /// </summary>
+        internal static TimeSpan ResolveDeadline(bool firstInProcess, TimeSpan configured)
+        {
+            TimeSpan floor = TimeSpan.FromMilliseconds(FIRST_FETCH_TIMEOUT_MS);
+            return firstInProcess && configured < floor ? floor : configured;
+        }
+
+        /// <summary>
         /// Reads the version the SDK reports about itself in labels. AssemblyVersion is always four
         /// parts, so it cannot represent the three-part version in the VERSION file; the
         /// informational version can.
@@ -355,32 +368,25 @@ namespace FailureFlags
                 return Array.Empty<Experiment>();
             }
 
-            // Send a copy. Callers reasonably hold a FailureFlag as a reusable template, and a
-            // method called Fetch has no business rewriting its argument.
-            FailureFlag payload = new()
-            {
-                Name = flag.Name,
-                Debug = flag.Debug,
-                Labels = new Dictionary<string, string>(flag.Labels ?? new Dictionary<string, string>())
-                {
-                    { "failure-flags-sdk-version", "failure-flags-net-v" + VERSION }
-                }
-            };
-
-            if (flag.Debug)
-            {
-                _logger.LogInformation("fetching experiments for: name: {Name}, labels: {Labels}", payload.Name, payload.Labels);
-            }
-
-            TimeSpan deadline = Interlocked.Exchange(ref _fetchedOnce, 1) == 0 && _timeout.TotalMilliseconds < FIRST_FETCH_TIMEOUT_MS
-                ? TimeSpan.FromMilliseconds(FIRST_FETCH_TIMEOUT_MS)
-                : _timeout;
+            TimeSpan deadline = ResolveDeadline(Interlocked.Exchange(ref _fetchedOnce, 1) == 0, _timeout);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(deadline);
 
             Experiment[] experiments;
             try
             {
+                // Send a copy. Callers reasonably hold a FailureFlag as a reusable template, and a
+                // method called Fetch has no business rewriting its argument. The version label is
+                // the SDK's, so it overwrites a caller's rather than colliding with it.
+                var labels = new Dictionary<string, string>(flag.Labels ?? new Dictionary<string, string>());
+                labels["failure-flags-sdk-version"] = "failure-flags-net-v" + VERSION;
+                FailureFlag payload = new() { Name = flag.Name, Debug = flag.Debug, Labels = labels };
+
+                if (flag.Debug)
+                {
+                    _logger.LogInformation("fetching experiments for: name: {Name}, labels: {Labels}", payload.Name, payload.Labels);
+                }
+
                 using var request = new HttpRequestMessage(HttpMethod.Post, _endpoint)
                 {
                     Content = new StringContent(JsonSerializer.Serialize(payload, FailureFlagsJsonContext.Default.FailureFlag), Encoding.UTF8, "application/json")
